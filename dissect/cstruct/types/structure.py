@@ -13,6 +13,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from dissect.cstruct.bitbuffer import BitBuffer
+from dissect.cstruct.region import BufferView
 from dissect.cstruct.types.base import (
     BaseType,
     MetaType,
@@ -512,7 +513,9 @@ class UnionMetaType(StructureMetaType):
             buf = stream
         else:
             offset = 0
-            buf = io.BytesIO(stream.read(cls.size))
+            # Keep a reference to the original input so pointer members still dereference against
+            # the region they were parsed in, even though their values are read from this copy.
+            buf = BufferView(stream.read(cls.size), pointer_stream=stream)
 
         for field in cls.__fields__:
             field_type = cls.cs.resolve(field.type)
@@ -541,6 +544,10 @@ class UnionMetaType(StructureMetaType):
             result = {}
             sizes = {}
             buf = stream.read(cls.size)
+            if len(buf) != cls.size:
+                # A truncated union must never be silently accepted, even if every individual
+                # member happens to fit in the bytes that were available.
+                raise EOFError(f"Read {len(buf)} bytes, but expected {cls.size}")
 
         # Create the object and set the values
         # Using type.__call__ directly calls the __init__ method of the class
@@ -550,6 +557,10 @@ class UnionMetaType(StructureMetaType):
         obj: Union = type.__call__(cls, **result)
         object.__setattr__(obj, "__dynamic_sizes__", sizes)
         object.__setattr__(obj, "_buf", buf)
+        # Remember the input the bytes originally came from, so any later reinterpretation of the
+        # same bytes (e.g. after assigning to a numerical member) resolves pointers in the same
+        # region, but with the new value.
+        object.__setattr__(obj, "_pointer_stream", stream)
 
         if cls.size is not None:
             obj._update()
@@ -628,9 +639,22 @@ class Union(Structure, metaclass=UnionMetaType):
         self._proxify()
 
     def _update(self) -> None:
-        result, sizes = self.__class__._read_fields(io.BytesIO(self._buf))
+        source = self._pointer_source()
+        buf = BufferView(self._buf)
+        if source is not None:
+            buf.pointer_stream = source
+
+        result, sizes = self.__class__._read_fields(buf)
         self.__dict__.update(result)
         object.__setattr__(self, "__dynamic_sizes__", sizes)
+
+    def _pointer_source(self) -> Any:
+        """Return the input stream any pointers in this union must resolve against.
+
+        ``None`` means this union was created without an original input, in which case pointers
+        resolve inside the union's own buffer.
+        """
+        return getattr(self, "_pointer_stream", None)
 
     def _proxify(self) -> None:
         def _proxy_structure(value: Structure) -> None:

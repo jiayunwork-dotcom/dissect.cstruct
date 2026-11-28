@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, TypeVar
 
 from dissect.cstruct.exceptions import ArraySizeError
 from dissect.cstruct.expression import Expression
+from dissect.cstruct.region import RegionStream, eof_error, validate_region
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,33 +72,78 @@ class MetaType(type):
         """Return the default value of this type."""
         return cls()
 
-    def reads(cls, data: bytes | memoryview | bytearray) -> Self:  # type: ignore
+    def reads(cls, data: bytes | memoryview | bytearray, region: tuple[int, int] | None = None) -> Self:  # type: ignore
         """Parse the given data from a bytes-like object.
 
         Args:
             data: Bytes-like object to parse.
+            region: Optional ``(base, length)`` address domain, in bytes of the original input.
+                When given, parsing starts at ``base`` and no byte outside the half-open interval
+                ``[base, base + length)`` can be consumed. Pointer values are still stored as read,
+                but are dereferenced relative to ``base``.
 
         Returns:
             The parsed value of this type.
-        """
-        return cls._read(BytesIO(data))
 
-    def read(cls, obj: BinaryIO | bytes | memoryview | bytearray) -> Self:  # type: ignore
+        Raises:
+            ValueError: If ``region`` is not a ``(base, length)`` pair of valid integers.
+        """
+        bounds = validate_region(region)
+        stream = BytesIO(data)
+
+        if bounds is None:
+            return cls._read(stream)
+
+        base, length = bounds
+        return cls._read_in_region(stream, base, length, base)
+
+    def read(
+        cls, obj: BinaryIO | bytes | memoryview | bytearray, region: tuple[int, int] | None = None
+    ) -> Self:  # type: ignore
         """Parse the given data.
 
         Args:
             obj: Data to parse. Can be a bytes-like object or a file-like object.
+            region: Optional ``(base, length)`` address domain, in bytes of the original input.
+                The stream's current position must lie inside the half-open interval
+                ``[base, base + length)``. Bytes outside the domain are never consumed and
+                pointers are dereferenced relative to ``base``.
 
         Returns:
             The parsed value of this type.
+
+        Raises:
+            ValueError: If ``region`` is invalid, or the current stream position is not inside it.
         """
+        bounds = validate_region(region)
+
         if _is_buffer_type(obj):
-            return cls.reads(obj)
+            return cls.reads(obj, region=bounds)
 
         if not _is_readable_type(obj):
             raise TypeError("Invalid object type")
 
-        return cls._read(obj)
+        if bounds is None:
+            return cls._read(obj)
+
+        base, length = bounds
+        return cls._read_in_region(obj, base, length, obj.tell())
+
+    def _read_in_region(cls, stream: BinaryIO, base: int, length: int, start: int) -> Self:  # type: ignore
+        """Read from ``stream`` inside a bounded region, starting at ``start``."""
+        if not base <= start < base + length:
+            raise ValueError(
+                f"Entry position 0x{start:x} is outside region "
+                f"[0x{base:x}, 0x{base + length:x}) (base={base}, length={length})"
+            )
+
+        bounded = RegionStream(stream, base, length)
+        bounded.seek(start)
+
+        try:
+            return cls._read(bounded)
+        except EOFError as e:
+            raise eof_error(bounded, e) from None
 
     def write(cls, stream: BinaryIO, value: Any) -> int:
         """Write a value to a writable file-like object.

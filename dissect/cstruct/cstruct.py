@@ -283,17 +283,48 @@ class cstruct:
         with Path(path).open() as fh:
             self.load(fh.read(), deftype, **kwargs)
 
-    def read(self, name: str, stream: BinaryIO) -> Any:
+    def read(
+        self,
+        name: str,
+        stream: BinaryIO | bytes | memoryview | bytearray,
+        region: tuple[int, int] | None = None,
+    ) -> Any:
         """Parse data using a given type.
 
         Args:
             name: Type name to read.
             stream: File-like object or byte string to parse.
+            region: Optional ``(base, length)`` address domain for the data, in bytes of the
+                original input. When given, data is parsed inside the half-open interval
+                ``[base, base + length)`` and pointers are dereferenced relative to ``base``. The
+                stream's current position must lie inside the domain. See
+                :meth:`~dissect.cstruct.types.base.MetaType.read` for details.
 
         Returns:
             The parsed data.
         """
-        return self.resolve(name).read(stream)
+        return self.resolve(name).read(stream, region=region)
+
+    def reads(
+        self,
+        name: str,
+        data: bytes | memoryview | bytearray,
+        region: tuple[int, int] | None = None,
+    ) -> Any:
+        """Parse data using a given type from a bytes-like object.
+
+        Args:
+            name: Type name to read.
+            data: Bytes-like object to parse.
+            region: Optional ``(base, length)`` address domain for the data, in bytes of the
+                original input. When given, parsing starts at ``base`` and pointers are
+                dereferenced relative to ``base``. See
+                :meth:`~dissect.cstruct.types.base.MetaType.reads` for details.
+
+        Returns:
+            The parsed data.
+        """
+        return self.resolve(name).reads(data, region=region)
 
     def resolve(self, name: type[BaseType] | str) -> type[BaseType]:
         """Resolve a type name to get the actual type object.

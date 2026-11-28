@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from io import BytesIO
 from operator import itemgetter
 from textwrap import dedent
 from typing import TYPE_CHECKING
@@ -10,6 +11,8 @@ import pytest
 from dissect.cstruct import compiler
 from dissect.cstruct.expression import Expression
 from dissect.cstruct.types.structure import Field
+
+from .utils import verify_compiled
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -385,3 +388,62 @@ def test_generate_fields_dynamic_before_bitfield(cs: cstruct, TestEnum: Enum, ot
     """
 
     assert output.strip() == dedent(expected).strip()
+
+
+def test_region_compiled_matches_interpreted() -> None:
+    """Compiled and interpreted reads must agree for pointers parsed inside an address domain."""
+    from dissect.cstruct import cstruct  # noqa: PLC0415
+
+    cdef = """
+    struct ctx {
+        uint32  magic;
+        uint16  *ptrs[2];
+        char    name[];
+    };
+
+    struct union_member {
+        union {
+            uint16 *ptr;
+            uint16  low;
+        } value;
+    };
+    """
+
+    # Record at base 0x10: magic, two pointer values relative to the base, and a name. Targets
+    # live just after the record, still addressed relative to the base.
+    data = bytearray(0x60)
+    base = 0x10
+    data[base + 0 : base + 4] = b"CTX!"
+    data[base + 4 : base + 6] = (0x20).to_bytes(2, "little")
+    data[base + 6 : base + 8] = (0x24).to_bytes(2, "little")
+    data[base + 8 : base + 13] = b"name\x00"
+    data[base + 0x20 : base + 0x22] = b"\x11\x11"
+    data[base + 0x24 : base + 0x26] = b"\x22\x22"
+
+    results = {}
+    for compiled in (True, False):
+        cs = cstruct(pointer="uint16")
+        cs.load(cdef, compiled=compiled)
+        assert verify_compiled(cs.ctx, compiled)
+
+        stream = BytesIO(bytes(data))
+        stream.seek(base)
+        obj = cs.ctx.read(stream, region=(base, 13))
+
+        results[compiled] = (
+            obj.magic,
+            [int(ptr) for ptr in obj.ptrs],
+            [ptr.dereference() for ptr in obj.ptrs],
+            obj.name,
+            stream.getvalue(),
+        )
+
+        # Reinterpreting a union member pointer inside a compiled structure.
+        ustream = BytesIO(bytes(data))
+        ustream.seek(base)
+        union_obj = cs.union_member.read(ustream, region=(base, 2))
+        union_obj.value.low = 0x24
+        results[compiled] += (union_obj.value.ptr.dereference(), ustream.getvalue())
+
+    assert results[True] == results[False]
+    assert results[True][:4] == (0x21585443, [0x20, 0x24], [0x1111, 0x2222], b"name")

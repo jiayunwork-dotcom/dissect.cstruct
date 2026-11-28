@@ -210,6 +210,73 @@ The API to access enum and flag members and their values in the same way as the 
 ### Custom types
 You can implement your own types by subclassing `BaseType`, and adding them to your cstruct instance with `add_custom_type(name, type, size, alignment, ...)`
 
+### Bounded reads with an address domain
+When parsing many records out of a single stream, a pointer stored in one record must be resolved
+relative to the start of *that* record, not relative to the start of the whole stream. Both
+`read` and `reads` accept an optional `region=(base, length)` keyword argument that declares the
+half-open byte interval `[base, base + length)` of the record inside the original input:
+
+```python
+from io import BytesIO
+
+from dissect.cstruct import cstruct
+
+cs = cstruct(pointer="uint16").load("""
+struct record {
+    uint16  magic;
+    char    *ptr;
+};
+""")
+
+# Two records in one stream. Both store the same pointer value 0x10, but each record has its own
+# address domain, so the pointers resolve to different targets.
+buf = bytearray(0x40)
+buf[0x00:0x02] = b"\xaa\xaa"
+buf[0x02:0x04] = (0x10).to_bytes(2, "little")
+buf[0x10:0x16] = b"alpha\x00"
+buf[0x20:0x22] = b"\xbb\xbb"
+buf[0x22:0x24] = (0x10).to_bytes(2, "little")
+buf[0x30:0x36] = b"bravo\x00"
+stream = BytesIO(bytes(buf))
+
+stream.seek(0x00)
+a = cs.record.read(stream, region=(0x00, 0x04))
+stream.seek(0x20)
+b = cs.record.read(stream, region=(0x20, 0x04))
+
+assert a.ptr == b.ptr == 0x10           # the raw, on-disk pointer value is preserved
+assert a.ptr.dereference() == b"alpha"  # 0x00 + 0x10
+assert b.ptr.dereference() == b"bravo"  # 0x20 + 0x10
+
+# `reads` starts at `base` instead of at the start of the bytes object.
+raw = bytearray(0x40)
+raw[0x20:0x22] = b"\x11\x22"
+assert cs.record.reads(bytes(raw), region=(0x20, 0x04)).magic == 0x2211
+```
+
+Semantics:
+
+- The domain is measured in bytes of the original input. `read` parses from the stream's current
+  position; `reads` parses from `base`. The entry position must lie inside the domain, otherwise a
+  `ValueError` is raised before any byte is consumed.
+- `base` must be a non-negative integer and `length` a positive integer (`bool` is rejected). An
+  invalid `region` raises `ValueError` before reading.
+- Parsing a structure, a fixed-length array or a null-terminated `char` string can never consume a
+  byte outside the domain. Running out of bytes, either past the domain or because the actual input
+  is truncated inside it, raises the library's `EOFError` describing the domain and the absolute
+  offset of the failure.
+- Pointers nested in structures, arrays and union members all use the domain of the record being
+  read. Dereferencing uses the raw pointer value `v` at `base + v`; `v == 0` is still a null
+  pointer. Serialization keeps the raw value.
+- Assigning to a union member so that the bytes are reinterpreted as a pointer produces a pointer
+  with the new value but the original domain — it never reuses a cached target. Pointers saved
+  before the modification, and pointers derived through arithmetic, keep their own value and domain.
+  Modifying a union never writes back to the input stream.
+- Dereferencing always restores the stream position, whether it succeeds or fails, and a failed
+  dereference is never cached.
+
+A runnable demonstration lives in [`examples/region.py`](examples/region.py).
+
 ### Custom definition parsers
 Don't like the C-like definition syntax? Write your own syntax parser!
 

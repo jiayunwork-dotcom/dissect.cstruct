@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from io import BytesIO
 from typing import TYPE_CHECKING
 
 import pytest
@@ -547,3 +548,74 @@ def test_codegen_hashable(cs: cstruct) -> None:
 
     assert hash(structure._generate_union__init__(hashable_fields).__code__)
     assert hash(structure._generate_union__init__(unhashable_fields).__code__)
+
+
+def test_union_region_pointer_reinterpret(cs: cstruct) -> None:
+    """A union modified so its bytes become a pointer must use the new value and the original region."""
+    cdef = """
+    union value {
+        uint16 *ptr;
+        uint16  low;
+    };
+    """
+    cs.pointer = cs.uint16
+    cs.load(cdef)
+
+    data = bytearray(0x40)
+    base = 0x10
+    data[base : base + 2] = (0x10).to_bytes(2, "little")
+    data[base + 0x10 : base + 0x12] = b"\xAA\xAA"
+    data[base + 0x12 : base + 0x14] = b"\xBB\xBB"
+
+    stream = BytesIO(bytes(data))
+    stream.seek(base)
+    union = cs.value.read(stream, region=(base, 2))
+
+    old = union.ptr
+    assert old == 0x10
+    assert old.dereference() == 0xAAAA
+
+    # Reinterpret the union bytes as a different pointer value.
+    union.low = 0x12
+    assert union.ptr == 0x12
+    assert union.ptr.dereference() == 0xBBBB
+    # The old pointer is untouched and keeps resolving in the original region.
+    assert old == 0x10
+    assert old.dereference() == 0xAAAA
+    # Modifying a union never writes back to the input stream.
+    assert stream.getvalue() == bytes(data)
+
+
+def test_union_region_nested_member(cs: cstruct) -> None:
+    cdef = """
+    union test {
+        struct {
+            uint16 a;
+            uint16 b;
+        } parts;
+        uint16 *ptr;
+    };
+    """
+    cs.pointer = cs.uint16
+    cs.load(cdef)
+
+    data = bytearray(0x40)
+    base = 0x08
+    data[base : base + 4] = b"\x10\x00\x00\x00"
+    data[base + 0x10 : base + 0x12] = b"\xAA\xAA"
+    data[base + 0x12 : base + 0x14] = b"\xBB\xBB"
+
+    stream = BytesIO(bytes(data))
+    stream.seek(base)
+    union = cs.test.read(stream, region=(base, 4))
+
+    old = union.ptr
+    assert old == 0x10
+    assert old.dereference() == 0xAAAA
+
+    # Assigning a nested member reinterprets the same bytes as a new pointer.
+    union.parts.a = 0x12
+    assert union.ptr == 0x12
+    assert union.ptr.dereference() == 0xBBBB
+    assert old.dereference() == 0xAAAA
+    assert stream.getvalue() == bytes(data)

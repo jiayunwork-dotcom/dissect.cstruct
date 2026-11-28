@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from io import BytesIO
 from unittest.mock import patch
 
 import pytest
@@ -251,3 +252,78 @@ def test_pointer_default(cs: cstruct) -> None:
 
     with pytest.raises(NullPointerDereference):
         ptr.__default__().dereference()
+
+
+def test_pointer_region_struct(cs: cstruct, compiled: bool) -> None:
+    """Pointers in a structure must count from the start of the record's address domain."""
+    cdef = """
+    struct ptrtest {
+        uint32  *ptr1;
+        uint32  *ptr2;
+    };
+    """
+    cs.pointer = cs.uint16
+    cs.load(cdef, compiled=compiled)
+
+    assert verify_compiled(cs.ptrtest, compiled)
+
+    # Two records, both holding the same pointer values. Record B lives at base 0x10. Its targets
+    # are placed at base + value, while record A's values would resolve to completely different
+    # (neighbouring) bytes if the base were ignored.
+    data = bytearray(0x30)
+    data[0x00:0x04] = b"\x04\x00\x08\x00"
+    data[0x04:0x08] = b"\x01\x02\x03\x04"
+    data[0x08:0x0C] = b"\x05\x06\x07\x08"
+    data[0x10:0x14] = b"\x04\x00\x08\x00"
+    data[0x14:0x18] = b"\x11\x12\x13\x14"
+    data[0x18:0x1C] = b"\x15\x16\x17\x18"
+
+    stream = BytesIO(bytes(data))
+    stream.seek(0x00)
+    rec_a = cs.ptrtest.read(stream, region=(0x00, 0x04))
+    stream.seek(0x10)
+    rec_b = cs.ptrtest.read(stream, region=(0x10, 0x04))
+
+    # Pointer integers and serialization keep the raw on-disk value.
+    assert rec_a.ptr1 == rec_b.ptr1 == 4
+    assert rec_a.ptr2 == rec_b.ptr2 == 8
+    assert rec_a.dumps() == b"\x04\x00\x08\x00"
+
+    assert rec_a.ptr1.dereference() == 0x04030201
+    assert rec_a.ptr2.dereference() == 0x08070605
+    assert rec_b.ptr1.dereference() == 0x14131211
+    assert rec_b.ptr2.dereference() == 0x18171615
+
+    # Pointer arithmetic keeps the region of the pointer it was derived from.
+    derived = rec_b.ptr1 + 0
+    assert derived.dereference() == 0x14131211
+
+
+def test_pointer_region_char(cs: cstruct, compiled: bool) -> None:
+    """A char pointer is a null-terminated string read at ``base + value``."""
+    cdef = """
+    struct mainargs {
+        uint8_t argc;
+        char   *args[2];
+    };
+    """
+    cs.pointer = cs.uint16
+    cs.load(cdef, compiled=compiled)
+
+    assert verify_compiled(cs.mainargs, compiled)
+
+    data = bytearray(0x40)
+    base = 0x08
+    # argc at base, args[0] at base+1, args[1] at base+3.
+    data[base + 0] = 0x02
+    data[base + 1 : base + 3] = (0x10).to_bytes(2, "little")
+    data[base + 3 : base + 5] = (0x14).to_bytes(2, "little")
+    data[base + 0x10 : base + 0x10 + 4] = b"one\x00"
+    data[base + 0x14 : base + 0x14 + 4] = b"two\x00"
+
+    obj = cs.mainargs.reads(bytes(data), region=(base, 5))
+    assert obj.argc == 2
+    assert obj.args[0] == 0x10
+    assert obj.args[1] == 0x14
+    assert obj.args[0].dereference() == b"one"
+    assert obj.args[1].dereference() == b"two"
