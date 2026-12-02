@@ -7,6 +7,13 @@ from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, TypeVar
 from dissect.cstruct.exceptions import ArraySizeError
 from dissect.cstruct.expression import Expression
 from dissect.cstruct.region import RegionStream, eof_error, validate_region
+from dissect.cstruct.source_layout import (
+    attach_source_span,
+    begin_source_layout,
+    end_source_layout,
+    get_source_span,
+    require_source_span,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -72,7 +79,12 @@ class MetaType(type):
         """Return the default value of this type."""
         return cls()
 
-    def reads(cls, data: bytes | memoryview | bytearray, region: tuple[int, int] | None = None) -> Self:  # type: ignore
+    def reads(
+        cls,
+        data: bytes | memoryview | bytearray,
+        region: tuple[int, int] | None = None,
+        source_layout: bool = False,
+    ) -> Self:  # type: ignore
         """Parse the given data from a bytes-like object.
 
         Args:
@@ -81,6 +93,9 @@ class MetaType(type):
                 When given, parsing starts at ``base`` and no byte outside the half-open interval
                 ``[base, base + length)`` can be consumed. Pointer values are still stored as read,
                 but are dereferenced relative to ``base``.
+            source_layout: Record the byte positions values are actually read from. The parsed value
+                gains a :meth:`source_spans` query; positions are half-open offsets from byte 0 of
+                ``data``. Recording adds no extra reads or seeks and never re-encodes the value.
 
         Returns:
             The parsed value of this type.
@@ -92,13 +107,25 @@ class MetaType(type):
         stream = BytesIO(data)
 
         if bounds is None:
-            return cls._read(stream)
+            if not source_layout:
+                return cls._read(stream)
+            start = stream.tell()
+            token = begin_source_layout()
+            try:
+                obj = cls._read(stream)
+                attach_source_span(obj, (start, stream.tell()))
+                return obj
+            finally:
+                end_source_layout(token)
 
         base, length = bounds
-        return cls._read_in_region(stream, base, length, base)
+        return cls._read_in_region(stream, base, length, base, source_layout=source_layout)
 
     def read(
-        cls, obj: BinaryIO | bytes | memoryview | bytearray, region: tuple[int, int] | None = None
+        cls,
+        obj: BinaryIO | bytes | memoryview | bytearray,
+        region: tuple[int, int] | None = None,
+        source_layout: bool = False,
     ) -> Self:  # type: ignore
         """Parse the given data.
 
@@ -108,6 +135,9 @@ class MetaType(type):
                 The stream's current position must lie inside the half-open interval
                 ``[base, base + length)``. Bytes outside the domain are never consumed and
                 pointers are dereferenced relative to ``base``.
+            source_layout: Record the byte positions values are actually read from. The parsed value
+                gains a :meth:`source_spans` query with half-open offsets in the original input.
+                Recording adds no extra reads or seeks and never re-encodes the value.
 
         Returns:
             The parsed value of this type.
@@ -118,18 +148,34 @@ class MetaType(type):
         bounds = validate_region(region)
 
         if _is_buffer_type(obj):
-            return cls.reads(obj, region=bounds)
+            return cls.reads(obj, region=bounds, source_layout=source_layout)
 
         if not _is_readable_type(obj):
             raise TypeError("Invalid object type")
 
         if bounds is None:
-            return cls._read(obj)
+            if not source_layout:
+                return cls._read(obj)
+            start = obj.tell()
+            token = begin_source_layout()
+            try:
+                parsed = cls._read(obj)
+                attach_source_span(parsed, (start, obj.tell()))
+                return parsed
+            finally:
+                end_source_layout(token)
 
         base, length = bounds
-        return cls._read_in_region(obj, base, length, obj.tell())
+        return cls._read_in_region(obj, base, length, obj.tell(), source_layout=source_layout)
 
-    def _read_in_region(cls, stream: BinaryIO, base: int, length: int, start: int) -> Self:  # type: ignore
+    def _read_in_region(
+        cls,
+        stream: BinaryIO,
+        base: int,
+        length: int,
+        start: int,
+        source_layout: bool = False,
+    ) -> Self:  # type: ignore
         """Read from ``stream`` inside a bounded region, starting at ``start``."""
         if not base <= start < base + length:
             raise ValueError(
@@ -140,10 +186,20 @@ class MetaType(type):
         bounded = RegionStream(stream, base, length)
         bounded.seek(start)
 
+        token = begin_source_layout() if source_layout else None
         try:
-            return cls._read(bounded)
-        except EOFError as e:
-            raise eof_error(bounded, e) from None
+            try:
+                parsed = cls._read(bounded)
+            except EOFError as e:
+                raise eof_error(bounded, e) from None
+
+            if source_layout:
+                # RegionStream.tell() reports absolute positions in the original input.
+                attach_source_span(parsed, (start, bounded.tell()))
+            return parsed
+        finally:
+            if token is not None:
+                end_source_layout(token)
 
     def write(cls, stream: BinaryIO, value: Any) -> int:
         """Write a value to a writable file-like object.
@@ -263,6 +319,18 @@ class BaseType(metaclass=MetaType):
     dumps = _overload(MetaType.dumps)
     write = _overload(MetaType.write)
 
+    def source_spans(self) -> list[tuple[str, int, int]]:
+        """Return the source positions this value was read from.
+
+        Every call returns a fresh list of ``(path, start, end)`` tuples with half-open byte
+        offsets into the original input. A scalar, plain array or union reports a single entry
+        with an empty path. Structures override this method to expand their fields recursively.
+
+        Raises:
+            ValueError: If this value was not read with ``source_layout=True``.
+        """
+        return [("", *require_source_span(self))]
+
     def __len__(self) -> int:
         """Return the byte size of the type."""
         if self.__class__.size is None:
@@ -329,6 +397,21 @@ class Array(list[T], BaseArray):
     @classmethod
     def _read(cls, stream: BinaryIO, context: dict[str, Any] | None = None) -> list[T]:
         return cls(super()._read(stream, context))
+
+    def source_spans(self) -> list[tuple[str, int, int]]:
+        # An array of structures is expanded by index; every other array is one plain span.
+        from dissect.cstruct.types.structure import Structure, Union
+
+        entry_type = self.__class__.type
+        if not self or not issubclass(entry_type, Structure) or issubclass(entry_type, Union):
+            return super().source_spans()
+
+        spans: list[tuple[str, int, int]] = []
+        for index, entry in enumerate(self):
+            prefix = f"[{index}]"
+            for path, start, end in entry.source_spans():
+                spans.append((f"{prefix}.{path}" if path else prefix, start, end))
+        return spans
 
 
 def _is_readable_type(value: object) -> bool:

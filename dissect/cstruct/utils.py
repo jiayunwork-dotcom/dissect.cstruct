@@ -188,25 +188,59 @@ def _dumpstruct(
     return None
 
 
+def _dump_source_layout(
+    structure: Structure,
+    offset: int,
+    output: str,
+) -> str | None:
+    """Render the recorded source positions of a structure as a plain text position table."""
+    lines = [f"{path} [{start + offset},{end + offset})" for path, start, end in structure.source_spans()]
+    table = "\n".join(lines)
+
+    if output == "print":
+        print(table)
+        return None
+    return table
+
+
 def dumpstruct(
     obj: Structure | type[Structure],
     data: bytes | None = None,
     offset: int = 0,
     color: bool = True,
     output: str = "print",
+    source_layout: bool = False,
+    region: tuple[int, int] | None = None,
 ) -> str | None:
     """Dump a structure or parsed structure instance.
 
-    Prints a colorized hexdump and parsed structure output.
+    Prints a colorized hexdump and parsed structure output. When ``source_layout=True``, prints a
+    plain text table of the byte positions each field was actually read from instead, one
+    ``path [start,end)`` entry per line with half-open offsets in the original input.
 
     Args:
         obj: Structure to dump.
         data: Bytes to parse the Structure on, if obj is not a parsed Structure already.
-        offset: Byte offset of the hexdump.
+        offset: Byte offset of the hexdump, or added to both endpoints of a source layout table.
         output: Output format, can be 'print' or 'string'.
+        source_layout: Report recorded source positions instead of a hexdump. The structure must
+            have been read with ``source_layout=True`` (a type plus ``data`` is re-read that way).
+        region: Optional ``(base, length)`` address domain used when re-reading a type plus data.
+
+    Raises:
+        ValueError: If ``source_layout=True`` is requested for an instance without recorded
+            positions, or the output argument is invalid.
     """
     if output not in ("print", "string"):
         raise ValueError(f"Invalid output argument: {output!r} (should be 'print' or 'string').")
+
+    if source_layout:
+        if isinstance(obj, Structure):
+            return _dump_source_layout(obj, offset, output)
+        if issubclass(obj, Structure) and data is not None:
+            parsed = obj.read(data, source_layout=True, region=region)
+            return _dump_source_layout(parsed, offset, output)
+        raise ValueError("Invalid arguments")
 
     if isinstance(obj, Structure):
         return _dumpstruct(obj, obj.dumps(), offset, color, output)

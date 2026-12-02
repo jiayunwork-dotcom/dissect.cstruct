@@ -277,6 +277,60 @@ Semantics:
 
 A runnable demonstration lives in [`examples/region.py`](examples/region.py).
 
+### Source layout: reporting the bytes a field was actually read from
+When a structure contains alignment padding, reporting fields against a re-encoded hexdump can make
+the padding bytes look like part of the field that follows them. Reading with `source_layout=True`
+instead records the exact half-open byte interval every value was read from, measured from byte 0
+of the original input:
+
+```python
+from dissect.cstruct import cstruct, dumpstruct
+
+cs = cstruct().load("""
+struct inner {
+    uint32 kind;
+    uint32 value;
+};
+
+struct record {
+    char     magic[4];
+    uint16   flags: 4;
+    uint16   type: 4;
+    inner    head;
+    inner    items[2];
+    uint32   plain[3];
+    uint32   empty[0];
+};
+""")
+
+obj = cs.record.reads(data, source_layout=True)
+obj.source_spans()
+# [('magic', 0, 4), ('flags', 4, 6), ('type', 4, 6), ('head.kind', 6, 10),
+#  ('head.value', 10, 14), ('items[0].kind', 14, 18), ..., ('plain', 30, 42),
+#  ('empty', 42, 42)]
+```
+
+Semantics:
+
+- `source_spans()` returns a fresh list of `(path, start, end)` tuples, half-open and in field
+  declaration order, recursively expanded. Named nested structures use dotted paths (`head.kind`),
+  structure arrays are expanded by index (`items[0].kind`). Plain arrays and unions name one whole
+  span, an empty array names its own zero-length span, and bit fields name the interval of their
+  storage unit (fields sharing a unit list the same interval). Alignment padding the structure
+  skipped is not listed. An anonymous embedded structure field raises `ValueError`.
+- Pointers name only the bytes holding the pointer value, never the dereferenced target.
+- Positions are fixed when the read succeeds: later mutations, shortened arrays, closing the stream
+  or reading the next record never change them. Recording adds no extra reads or seeks and never
+  derives positions from re-encoded bytes; compiled and interpreted reads report identical spans.
+- Reading without `source_layout=True` keeps the original behavior, and such instances raise
+  `ValueError` on a layout query. The flag combines with `region`; positions stay absolute in the
+  original input.
+- `dumpstruct(obj, source_layout=True, output="string")` (or the `Type, data` form) returns a plain
+  text table with one `path [start,end)` entry per line. `output="print"` prints the same table and
+  returns `None`, and the existing `offset` argument is added to both displayed endpoints only.
+
+A runnable demonstration lives in [`examples/source_layout.py`](examples/source_layout.py).
+
 ### Custom definition parsers
 Don't like the C-like definition syntax? Write your own syntax parser!
 

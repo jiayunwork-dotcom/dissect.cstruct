@@ -14,7 +14,19 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 from dissect.cstruct.bitbuffer import BitBuffer
 from dissect.cstruct.region import BufferView
+from dissect.cstruct.source_layout import (
+    attach_field_spans,
+    attach_source_span,
+    get_field_spans,
+    get_source_span,
+    require_field_spans,
+    require_source_span,
+    source_layout_active,
+    suspend_source_layout,
+)
 from dissect.cstruct.types.base import (
+    Array,
+    BaseArray,
     BaseType,
     MetaType,
     _is_buffer_type,
@@ -250,9 +262,11 @@ class StructureMetaType(MetaType):
     def _read(cls, stream: BinaryIO, context: dict[str, Any] | None = None) -> Self:  # type: ignore
         bit_buffer = BitBuffer(stream, cls.cs.endian)
         struct_start = stream.tell()
+        layout = source_layout_active() is not None
 
         result = {}
         sizes = {}
+        spans: dict[str, tuple[int, int]] = {}
         for field in cls.__fields__:
             offset = stream.tell()
 
@@ -273,15 +287,28 @@ class StructureMetaType(MetaType):
                     value = bit_buffer.read(field.type, field.bits)
 
                 result[field._name] = value
+                if layout:
+                    # Bit fields name the whole storage unit; fields sharing one unit get the
+                    # same interval.
+                    spans[field._name] = bit_buffer.layout_span
                 continue
 
             bit_buffer.reset()
+
+            if layout:
+                start = stream.tell()
 
             value = field.type._read(stream, result)
 
             result[field._name] = value
             if field.type.dynamic:
                 sizes[field._name] = stream.tell() - offset
+            if layout:
+                end = stream.tell()
+                spans[field._name] = (start, end)
+                if isinstance(value, BaseArray) and not value:
+                    # An empty array still names its own zero-length position.
+                    attach_source_span(value, (start, start))
 
         if cls.__align__:
             # Align the stream
@@ -291,6 +318,8 @@ class StructureMetaType(MetaType):
         # This is faster than calling cls() and bypasses the metaclass __call__ method
         obj = type.__call__(cls, **result)
         obj.__dynamic_sizes__ = sizes
+        if layout:
+            attach_field_spans(obj, spans)
         return obj
 
     def _read_0(cls, stream: BinaryIO, context: dict[str, Any] | None = None) -> list[Self]:  # type: ignore
@@ -420,6 +449,89 @@ class Structure(BaseType, metaclass=StructureMetaType):
     def __sizes__(self) -> Mapping[str, int | None]:
         return ChainMap(self.__class__.__static_sizes__, self.__dynamic_sizes__)
 
+    def source_spans(self) -> list[tuple[str, int, int]]:
+        """Return the recorded source positions of every field, in declaration order.
+
+        Named nested structures are expanded with dotted paths (``head.kind``), arrays of
+        structures are expanded by index (``items[0].kind``). Plain arrays and unions name one
+        whole span; bit fields sharing a storage unit list the same span; alignment padding that
+        the structure skipped is not listed.
+
+        Raises:
+            ValueError: If this structure was not read with ``source_layout=True``, or it contains
+                an anonymous embedded structure field, whose flattened fields have no stable path.
+        """
+        spans = require_field_spans(self)
+        result: list[tuple[str, int, int]] = []
+        _collect_field_spans(self, "", spans, result)
+        return result
+
+
+def _join_path(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name
+
+
+def _collect_field_spans(
+    structure: Structure,
+    prefix: str,
+    spans: Mapping[str, tuple[int, int]],
+    result: list[tuple[str, int, int]],
+) -> None:
+    """Walk the declared fields of ``structure`` and append their source spans in order."""
+    for field in structure.__class__.__fields__:
+        value = getattr(structure, field._name)
+        name = _join_path(prefix, field._name)
+
+        if isinstance(field.type, StructureMetaType) and field.name is None:
+            raise ValueError(
+                f"Cannot report source spans for anonymous structure field {field._name!r}: "
+                "its flattened fields have no stable path"
+            )
+
+        if isinstance(value, Union):
+            # A union names one whole span; its members reinterpret that same interval.
+            result.append((name, *spans[field._name]))
+        elif isinstance(value, BaseArray):
+            _collect_array_spans(value, name, spans[field._name], result)
+        elif isinstance(value, Structure):
+            nested = get_field_spans(value)
+            if nested is None:
+                raise ValueError(
+                    f"Nested structure {name!r} has no recorded source positions: read the "
+                    "outer structure with source_layout=True"
+                )
+            _collect_field_spans(value, name, nested, result)
+        else:
+            result.append((name, *spans[field._name]))
+
+
+def _collect_array_spans(
+    array: BaseArray,
+    name: str,
+    own_span: tuple[int, int],
+    result: list[tuple[str, int, int]],
+) -> None:
+    """Append the span of an array field, expanding structure arrays by index."""
+    if not array or not isinstance(array, Array):
+        # Plain arrays (including empty ones and arrays of non-structures) name one whole span.
+        result.append((name, *own_span))
+        return
+
+    entry_type = array.__class__.type
+    if not issubclass(entry_type, Structure) or issubclass(entry_type, Union):
+        result.append((name, *own_span))
+        return
+
+    for index, entry in enumerate(array):
+        entry_path = f"{name}[{index}]"
+        nested = get_field_spans(entry)
+        if nested is None:
+            # Fall back to the entry's own recorded span if it has no field map.
+            entry_span = get_source_span(entry)
+            result.append((entry_path, *(entry_span if entry_span is not None else own_span)))
+            continue
+        _collect_field_spans(entry, entry_path, nested, result)
+
 
 class StructureValuesProxy(MutableMapping):
     """A proxy for the values of fields of a Structure."""
@@ -517,23 +629,28 @@ class UnionMetaType(StructureMetaType):
             # the region they were parsed in, even though their values are read from this copy.
             buf = BufferView(stream.read(cls.size), pointer_stream=stream)
 
-        for field in cls.__fields__:
-            field_type = cls.cs.resolve(field.type)
+        # Members are parsed from an isolated copy of the union bytes; their positions must never
+        # be reported against that copy. The union itself names one whole span instead.
+        with suspend_source_layout():
+            for field in cls.__fields__:
+                field_type = cls.cs.resolve(field.type)
 
-            start = 0
-            if field.offset is not None:
-                start = field.offset
+                start = 0
+                if field.offset is not None:
+                    start = field.offset
 
-            buf.seek(offset + start)
-            value = field_type._read(buf, result)
+                buf.seek(offset + start)
+                value = field_type._read(buf, result)
 
-            result[field._name] = value
-            if field.type.dynamic:
-                sizes[field._name] = buf.tell() - start
+                result[field._name] = value
+                if field.type.dynamic:
+                    sizes[field._name] = buf.tell() - start
 
         return result, sizes
 
     def _read(cls, stream: BinaryIO, context: dict[str, Any] | None = None) -> Self:  # type: ignore
+        layout = source_layout_active() is not None
+        union_start = stream.tell()
         if cls.size is None:
             start = stream.tell()
             result, sizes = cls._read_fields(stream, context)
@@ -561,6 +678,8 @@ class UnionMetaType(StructureMetaType):
         # same bytes (e.g. after assigning to a numerical member) resolves pointers in the same
         # region, but with the new value.
         object.__setattr__(obj, "_pointer_stream", stream)
+        if layout:
+            attach_source_span(obj, (union_start, stream.tell()))
 
         if cls.size is not None:
             obj._update()
@@ -607,6 +726,10 @@ class Union(Structure, metaclass=UnionMetaType):
     """Base class for cstruct union type classes."""
 
     _buf: bytes
+
+    def source_spans(self) -> list[tuple[str, int, int]]:
+        # A union reinterprets one shared interval, so it always reports a single whole span.
+        return [("", *require_source_span(self))]
 
     def __eq__(self, other: object) -> bool:
         return self.__class__ is other.__class__ and bytes(self) == bytes(other)

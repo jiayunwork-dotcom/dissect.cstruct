@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   constrained to the half-open interval `[base, base + length)` of the original input, and pointers
   are dereferenced at `base + value` relative to that domain. Dereferencing is thread-safe and
   always restores the stream position.
+- `read`, `reads` and the `cstruct` equivalents now accept `source_layout=True`. Values parsed this
+  way record the exact byte positions they were read from, queryable through `source_spans()`.
+  Positions are half-open offsets from byte 0 of the original input, are fixed once the read
+  succeeds, add no extra reads or seeks, and never re-encode the value. `dumpstruct` gained a
+  `source_layout=True` mode that prints a plain text `path [start,end)` position table.
 
 ### Changed
 

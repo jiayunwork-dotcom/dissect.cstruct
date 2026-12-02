@@ -288,6 +288,7 @@ class cstruct:
         name: str,
         stream: BinaryIO | bytes | memoryview | bytearray,
         region: tuple[int, int] | None = None,
+        source_layout: bool = False,
     ) -> Any:
         """Parse data using a given type.
 
@@ -299,17 +300,21 @@ class cstruct:
                 ``[base, base + length)`` and pointers are dereferenced relative to ``base``. The
                 stream's current position must lie inside the domain. See
                 :meth:`~dissect.cstruct.types.base.MetaType.read` for details.
+            source_layout: Record the byte positions values are actually read from. The parsed value
+                gains a :meth:`~dissect.cstruct.types.base.BaseType.source_spans` query. Recording
+                adds no extra reads or seeks and never re-encodes the value.
 
         Returns:
             The parsed data.
         """
-        return self.resolve(name).read(stream, region=region)
+        return self.resolve(name).read(stream, region=region, source_layout=source_layout)
 
     def reads(
         self,
         name: str,
         data: bytes | memoryview | bytearray,
         region: tuple[int, int] | None = None,
+        source_layout: bool = False,
     ) -> Any:
         """Parse data using a given type from a bytes-like object.
 
@@ -320,11 +325,14 @@ class cstruct:
                 original input. When given, parsing starts at ``base`` and pointers are
                 dereferenced relative to ``base``. See
                 :meth:`~dissect.cstruct.types.base.MetaType.reads` for details.
+            source_layout: Record the byte positions values are actually read from. The parsed value
+                gains a :meth:`~dissect.cstruct.types.base.BaseType.source_spans` query. Recording
+                adds no extra reads or seeks and never re-encodes the value.
 
         Returns:
             The parsed data.
         """
-        return self.resolve(name).reads(data, region=region)
+        return self.resolve(name).reads(data, region=region, source_layout=source_layout)
 
     def resolve(self, name: type[BaseType] | str) -> type[BaseType]:
         """Resolve a type name to get the actual type object.

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, BinaryIO
 
+from dissect.cstruct.source_layout import source_layout_active
+
 if TYPE_CHECKING:
     from dissect.cstruct.types import BaseType
 
@@ -16,15 +18,34 @@ class BitBuffer:
         self._type: type[BaseType] | None = None
         self._buffer = 0
         self._remaining = 0
+        self._layout_span: tuple[int, int] | None = None
+
+    @property
+    def layout_span(self) -> tuple[int, int] | None:
+        """The ``(start, end)`` bytes of the storage unit backing the current bit field.
+
+        Only set while a read with source layout recording is active. Bit fields sharing the same
+        storage unit observe the same half-open interval.
+        """
+        return self._layout_span
 
     def read(self, field_type: type[BaseType], bits: int) -> int:
         if self._remaining == 0 or self._type != field_type:
             if field_type.size is None:
                 raise ValueError("Reading variable-length fields is unsupported")
 
-            self._type = field_type
-            self._remaining = field_type.size * 8
-            self._buffer = field_type._read(self.stream)
+            if source_layout_active() is not None:
+                # Record the exact bytes of the storage unit, before consuming them.
+                start = self.stream.tell()
+                self._type = field_type
+                self._remaining = field_type.size * 8
+                self._buffer = field_type._read(self.stream)
+                self._layout_span = (start, self.stream.tell())
+            else:
+                self._type = field_type
+                self._remaining = field_type.size * 8
+                self._buffer = field_type._read(self.stream)
+                self._layout_span = None
 
         if isinstance(self._buffer, bytes):
             if self.endian == "<":
@@ -80,3 +101,4 @@ class BitBuffer:
         self._type = None
         self._buffer = 0
         self._remaining = 0
+        self._layout_span = None

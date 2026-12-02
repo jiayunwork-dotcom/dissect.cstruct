@@ -9,6 +9,7 @@ from textwrap import dedent, indent
 from typing import TYPE_CHECKING
 
 from dissect.cstruct.bitbuffer import BitBuffer
+from dissect.cstruct.source_layout import attach_field_spans, attach_source_span, source_layout_active
 from dissect.cstruct.types import (
     Array,
     BaseType,
@@ -103,7 +104,18 @@ class _ReadSourceGenerator:
         symbols = {token: field.type for token, field in self.field_map.items()}
 
         code = python_compile(source, f"<compiled {self.name or 'anonymous'}._read>", "exec")
-        exec(code, {"BitBuffer": BitBuffer, "_struct": _struct, **symbols}, d := {})
+        exec(
+            code,
+            {
+                "BitBuffer": BitBuffer,
+                "_struct": _struct,
+                "_cs_attach_field_spans": attach_field_spans,
+                "_cs_attach_source_span": attach_source_span,
+                "_cs_layout_active": source_layout_active,
+                **symbols,
+            },
+            d := {},
+        )
         obj = d.popitem()[1]
         obj.__source__ = source
 
@@ -114,6 +126,8 @@ class _ReadSourceGenerator:
         r = {}
         s = {}
         o = stream.tell()
+        _layout = _cs_layout_active() is not None
+        _spans = {}
         """
 
         if any(field.bits for field in self.fields):
@@ -124,6 +138,8 @@ class _ReadSourceGenerator:
         outro = """
         obj = type.__call__(cls, **r)
         obj.__dynamic_sizes__ = s
+        if _layout:
+            _cs_attach_field_spans(obj, _spans)
 
         return obj
         """
@@ -227,8 +243,12 @@ class _ReadSourceGenerator:
     def _generate_structure(self, field: Field) -> Iterator[str]:
         template = f"""
         {"_s = stream.tell()" if field.type.dynamic else ""}
+        if _layout:
+            _fs = stream.tell()
         r["{field._name}"] = {self._map_field(field)}._read(stream, context=r)
         {f's["{field._name}"] = stream.tell() - _s' if field.type.dynamic else ""}
+        if _layout:
+            _spans["{field._name}"] = (_fs, stream.tell())
         """
 
         yield dedent(template)
@@ -236,8 +256,15 @@ class _ReadSourceGenerator:
     def _generate_array(self, field: Field) -> Iterator[str]:
         template = f"""
         {"_s = stream.tell()" if field.type.dynamic else ""}
+        if _layout:
+            _fs = stream.tell()
         r["{field._name}"] = {self._map_field(field)}._read(stream, context=r)
         {f's["{field._name}"] = stream.tell() - _s' if field.type.dynamic else ""}
+        if _layout:
+            _fe = stream.tell()
+            _spans["{field._name}"] = (_fs, _fe)
+            if not r["{field._name}"]:
+                _cs_attach_source_span(r["{field._name}"], (_fs, _fs))
         """
 
         yield dedent(template)
@@ -257,6 +284,8 @@ class _ReadSourceGenerator:
         template = f"""
         _t = {lookup}
         r["{field._name}"] = type.__call__(_t, bit_reader.read({read_type}, {field.bits}))
+        if _layout:
+            _spans["{field._name}"] = bit_reader.layout_span
         """
 
         yield dedent(template)
@@ -267,12 +296,23 @@ class _ReadSourceGenerator:
 
         size = 0
         slice_index = 0
+        # Offset of each field inside the block's single combined read, including padding.
+        field_offsets: dict[str, int] = {}
+        # Fields that consume no bytes (void) still name their own zero-length position, at the
+        # point in the block where they are declared.
+        zero_sized: dict[str, int] = {}
+        block_start = fields[0].offset
+        for field in fields:
+            read_type = _get_read_type(self.cs, field.type)
+            if issubclass(read_type, (Void, VoidArray)):
+                zero_sized[field._name] = (field.offset or 0) - (block_start or 0)
         for field, count, _ in info:
             if field is None:
                 # Padding
                 size += count
                 continue
 
+            field_offsets[field._name] = size
             field_type = field.type
             read_type = _get_read_type(self.cs, field_type)
 
@@ -336,12 +376,42 @@ class _ReadSourceGenerator:
             unpack = f'data = _struct(cls.cs.endian, "{fmt}").unpack(buf)\n'
 
         template = f"""
+        if _layout:
+            _bs = stream.tell()
         buf = stream.read({size})
         if len(buf) != {size}: raise EOFError()
         {unpack}
         """
 
-        yield dedent(template) + "\n".join(reads)
+        emitted = dedent(template) + "\n".join(reads)
+
+        if not field_offsets and not zero_sized:
+            yield emitted
+            return
+
+        # The block still does one combined read; spans are derived from the position of that read
+        # and the static offsets of the participating fields, so no extra input is consumed.
+        layout_lines = ["if _layout:"]
+        for field in fields:
+            name = field._name
+            if name in zero_sized:
+                offset = zero_sized[name]
+                layout_lines.append(f"    _spans[{name!r}] = (_bs + {offset}, _bs + {offset})")
+                continue
+
+            offset = field_offsets.get(name)
+            if offset is None:
+                continue
+            field_size = field.type.size or 0
+            layout_lines.append(
+                f"    _spans[{name!r}] = (_bs + {offset}, _bs + {offset + field_size})"
+            )
+            if issubclass(field.type, (Array, CharArray, WcharArray)) and field.type.num_entries == 0:
+                layout_lines.append(
+                    f"    _cs_attach_source_span(r[{name!r}], (_bs + {offset}, _bs + {offset}))"
+                )
+
+        yield emitted + "\n" + "\n".join(layout_lines)
 
 
 def _generate_struct_info(cs: cstruct, fields: list[Field], align: bool = False) -> Iterator[tuple[Field, int, str]]:
